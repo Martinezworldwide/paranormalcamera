@@ -5,9 +5,10 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Paranormal VR Passthrough</title>
     <style>
-        body { 
-            margin: 0; 
+        body {
+            margin: 0;
             overflow: hidden;
+            background: #000;
         }
         #vr-button {
             position: fixed;
@@ -33,122 +34,311 @@
             border-radius: 5px;
             text-align: center;
             z-index: 1000;
+            max-width: 90%;
+        }
+        #preview {
+            display: none;
         }
     </style>
 </head>
 <body>
     <div id="instructions">Click "Enter VR" for paranormal passthrough vision</div>
     <button id="vr-button">Enter VR</button>
+    <video id="preview" autoplay playsinline muted></video>
     <canvas id="canvas"></canvas>
 
     <script>
+        const instructions = document.getElementById("instructions");
+        const vrButton = document.getElementById("vr-button");
+        const preview = document.getElementById("preview");
+        const canvas = document.getElementById("canvas");
+
         if (!navigator.xr) {
-            document.getElementById('instructions').textContent = 'WebXR not supported';
-            document.getElementById('vr-button').style.display = 'none';
+            instructions.textContent = "WebXR is not supported in this browser.";
+            vrButton.style.display = "none";
         }
 
-        const canvas = document.getElementById('canvas');
-        const gl = canvas.getContext('webgl2', { xrCompatible: true });
+        const gl = canvas.getContext("webgl2", { xrCompatible: true });
+        if (!gl) {
+            instructions.textContent = "WebGL2 is required for VR rendering.";
+            vrButton.style.display = "none";
+        }
+
         let xrSession = null;
         let xrReferenceSpace = null;
+        let xrGlLayer = null;
+        let xrBinding = null;
+        let cameraStream = null;
+        let cameraTexture = null;
+        let videoTexture = null;
+        let shaderProgram = null;
+        let vertexBuffer = null;
+        let useCameraAccess = false;
+        let filterMode = 1; // // 1 = negative, 2 = thermal
 
-        // Vertex shader for passthrough
         const vsSource = `#version 300 es
-            in vec4 position;
+            in vec2 position;
+            out vec2 vUV;
             void main() {
-                gl_Position = position;
+                vUV = position * 0.5 + 0.5;
+                gl_Position = vec4(position, 0.0, 1.0);
             }`;
 
-        // Fragment shader with negative effect
         const fsSource = `#version 300 es
             precision mediump float;
-            uniform sampler2D passthrough;
+            in vec2 vUV;
+            uniform sampler2D cameraImage;
+            uniform int filterMode;
             out vec4 outColor;
-            
+
+            vec3 applyThermal(vec3 color) {
+                float avg = (color.r + color.g + color.b) / 3.0;
+                if (avg < 0.5) {
+                    return vec3(0.0, 0.0, 1.0 - avg * 2.0);
+                }
+                return vec3((avg - 0.5) * 2.0, 1.0 - (avg - 0.5) * 2.0, 0.0);
+            }
+
             void main() {
-                vec4 color = texture(passthrough, gl_FragCoord.xy / vec2(${window.innerWidth}.0, ${window.innerHeight}.0));
-                // Apply negative effect
-                outColor = vec4(1.0 - color.rgb, color.a);
+                vec4 color = texture(cameraImage, vUV);
+                if (filterMode == 1) {
+                    outColor = vec4(1.0 - color.rgb, color.a);
+                } else if (filterMode == 2) {
+                    outColor = vec4(applyThermal(color.rgb), color.a);
+                } else {
+                    outColor = color;
+                }
             }`;
 
-        // Initialize WebGL program
-        function initShaderProgram(gl, vsSource, fsSource) {
-            const vertexShader = gl.createShader(gl.VERTEX_SHADER);
-            gl.shaderSource(vertexShader, vsSource);
-            gl.compileShader(vertexShader);
+        function initShaderProgram(glContext, vertexSource, fragmentSource) {
+            const vertexShader = glContext.createShader(glContext.VERTEX_SHADER);
+            glContext.shaderSource(vertexShader, vertexSource);
+            glContext.compileShader(vertexShader);
+            if (!glContext.getShaderParameter(vertexShader, glContext.COMPILE_STATUS)) {
+                throw new Error(glContext.getShaderInfoLog(vertexShader));
+            }
 
-            const fragmentShader = gl.createShader(gl.FRAGMENT_SHADER);
-            gl.shaderSource(fragmentShader, fsSource);
-            gl.compileShader(fragmentShader);
+            const fragmentShader = glContext.createShader(glContext.FRAGMENT_SHADER);
+            glContext.shaderSource(fragmentShader, fragmentSource);
+            glContext.compileShader(fragmentShader);
+            if (!glContext.getShaderParameter(fragmentShader, glContext.COMPILE_STATUS)) {
+                throw new Error(glContext.getShaderInfoLog(fragmentShader));
+            }
 
-            const shaderProgram = gl.createProgram();
-            gl.attachShader(shaderProgram, vertexShader);
-            gl.attachShader(shaderProgram, fragmentShader);
-            gl.linkProgram(shaderProgram);
+            const program = glContext.createProgram();
+            glContext.attachShader(program, vertexShader);
+            glContext.attachShader(program, fragmentShader);
+            glContext.linkProgram(program);
+            if (!glContext.getProgramParameter(program, glContext.LINK_STATUS)) {
+                throw new Error(glContext.getProgramInfoLog(program));
+            }
 
-            return shaderProgram;
+            return program;
         }
 
-        // Initialize WebXR session
+        function createFullscreenQuad(glContext) {
+            const buffer = glContext.createBuffer();
+            glContext.bindBuffer(glContext.ARRAY_BUFFER, buffer);
+            glContext.bufferData(
+                glContext.ARRAY_BUFFER,
+                new Float32Array([
+                    -1, -1,
+                     1, -1,
+                    -1,  1,
+                    -1,  1,
+                     1, -1,
+                     1,  1
+                ]),
+                glContext.STATIC_DRAW
+            );
+            return buffer;
+        }
+
+        function createVideoTexture(glContext) {
+            const texture = glContext.createTexture();
+            glContext.bindTexture(glContext.TEXTURE_2D, texture);
+            glContext.texParameteri(glContext.TEXTURE_2D, glContext.TEXTURE_MIN_FILTER, glContext.LINEAR);
+            glContext.texParameteri(glContext.TEXTURE_2D, glContext.TEXTURE_MAG_FILTER, glContext.LINEAR);
+            glContext.texParameteri(glContext.TEXTURE_2D, glContext.TEXTURE_WRAP_S, glContext.CLAMP_TO_EDGE);
+            glContext.texParameteri(glContext.TEXTURE_2D, glContext.TEXTURE_WRAP_T, glContext.CLAMP_TO_EDGE);
+            return texture;
+        }
+
+        async function startCameraFeed() {
+            if (cameraStream) {
+                return;
+            }
+
+            cameraStream = await navigator.mediaDevices.getUserMedia({
+                video: {
+                    facingMode: { ideal: "environment" },
+                    width: { ideal: 1920 },
+                    height: { ideal: 1080 }
+                },
+                audio: false
+            });
+
+            preview.srcObject = cameraStream;
+            await preview.play();
+
+            videoTexture = createVideoTexture(gl);
+        }
+
+        function bindCameraTexture(glContext) {
+            glContext.activeTexture(glContext.TEXTURE0);
+            glContext.bindTexture(glContext.TEXTURE_2D, videoTexture);
+            glContext.texImage2D(
+                glContext.TEXTURE_2D,
+                0,
+                glContext.RGBA,
+                glContext.RGBA,
+                glContext.UNSIGNED_BYTE,
+                preview
+            );
+            glContext.uniform1i(glContext.getUniformLocation(shaderProgram, "cameraImage"), 0);
+            glContext.uniform1i(glContext.getUniformLocation(shaderProgram, "filterMode"), filterMode);
+        }
+
+        function drawCameraQuad(glContext) {
+            const positionLocation = glContext.getAttribLocation(shaderProgram, "position");
+            glContext.bindBuffer(glContext.ARRAY_BUFFER, vertexBuffer);
+            glContext.enableVertexAttribArray(positionLocation);
+            glContext.vertexAttribPointer(positionLocation, 2, glContext.FLOAT, false, 0, 0);
+            glContext.drawArrays(glContext.TRIANGLES, 0, 6);
+        }
+
         async function initXR() {
             try {
-                // Check if passthrough is supported
-                const supported = await navigator.xr.isSessionSupported('immersive-ar');
-                if (!supported) {
-                    throw new Error('Passthrough not supported');
+                vrButton.disabled = true;
+                instructions.textContent = "Starting camera and VR session...";
+
+                await startCameraFeed();
+
+                const sessionModes = ["immersive-ar", "immersive-vr"];
+                let sessionMode = null;
+
+                for (const mode of sessionModes) {
+                    if (await navigator.xr.isSessionSupported(mode)) {
+                        sessionMode = mode;
+                        break;
+                    }
                 }
 
-                // Request session with passthrough
-                xrSession = await navigator.xr.requestSession('immersive-ar', {
-                    requiredFeatures: ['local-floor', 'plane-detection'],
-                    optionalFeatures: ['dom-overlay'],
+                if (!sessionMode) {
+                    throw new Error("No immersive VR/AR session is supported on this device.");
+                }
+
+                const optionalFeatures = ["local-floor", "camera-access", "dom-overlay"];
+                if (sessionMode === "immersive-vr") {
+                    optionalFeatures.push("local");
+                }
+
+                xrSession = await navigator.xr.requestSession(sessionMode, {
+                    optionalFeatures,
                     domOverlay: { root: document.body }
                 });
 
-                // Set up GL for XR
-                gl.makeXRCompatible();
+                await gl.makeXRCompatible();
 
-                // Create reference space
-                xrReferenceSpace = await xrSession.requestReferenceSpace('local-floor');
-
-                // Set up render loop
-                xrSession.requestAnimationFrame(onXRFrame);
-
-                // Initialize shaders
-                const shaderProgram = initShaderProgram(gl, vsSource, fsSource);
+                shaderProgram = initShaderProgram(gl, vsSource, fsSource);
+                vertexBuffer = createFullscreenQuad(gl);
                 gl.useProgram(shaderProgram);
 
+                xrGlLayer = new XRWebGLLayer(xrSession, gl);
+                xrSession.updateRenderState({ baseLayer: xrGlLayer });
+
+                if (typeof XRWebGLBinding !== "undefined") {
+                    xrBinding = new XRWebGLBinding(xrSession, gl);
+                }
+
+                useCameraAccess = xrSession.enabledFeatures?.includes("camera-access") && !!xrBinding;
+
+                const spaceType = xrSession.enabledFeatures?.includes("local-floor") ? "local-floor" : "local";
+                xrReferenceSpace = await xrSession.requestReferenceSpace(spaceType);
+
+                xrSession.addEventListener("end", onSessionEnd);
+                instructions.textContent = sessionMode === "immersive-ar"
+                    ? "Paranormal AR vision active. Exit VR from your headset menu."
+                    : "Paranormal VR vision active. Exit VR from your headset menu.";
+                vrButton.style.display = "none";
+
+                xrSession.requestAnimationFrame(onXRFrame);
             } catch (err) {
-                console.error('Error initializing XR:', err);
-                document.getElementById('instructions').textContent = 'Error: ' + err.message;
+                console.error("Error initializing XR:", err);
+                instructions.textContent = "Error: " + err.message;
+                vrButton.disabled = false;
+                cleanupCamera();
             }
         }
 
-        // XR animation frame
         function onXRFrame(time, frame) {
             const session = frame.session;
             session.requestAnimationFrame(onXRFrame);
 
             const pose = frame.getViewerPose(xrReferenceSpace);
-            if (!pose) return;
+            if (!pose) {
+                return;
+            }
 
-            // Apply negative effect to passthrough
+            gl.bindFramebuffer(gl.FRAMEBUFFER, xrGlLayer.framebuffer);
+
             for (const view of pose.views) {
                 const viewport = session.renderState.baseLayer.getViewport(view);
                 gl.viewport(viewport.x, viewport.y, viewport.width, viewport.height);
-                
-                // Draw with negative shader
-                gl.drawArrays(gl.TRIANGLES, 0, 3);
+                gl.clearColor(0, 0, 0, 1);
+                gl.clear(gl.COLOR_BUFFER_BIT);
+
+                let drewCameraAccess = false;
+
+                // // Prefer headset camera passthrough when supported
+                if (useCameraAccess && xrBinding) {
+                    const cameraImage = xrBinding.getCameraImage(view);
+                    if (cameraImage) {
+                        if (!cameraTexture) {
+                            cameraTexture = createVideoTexture(gl);
+                        }
+
+                        // // Copy headset camera passthrough into a WebGL texture
+                        cameraImage.copyToTexture({ texture: cameraTexture });
+
+                        gl.activeTexture(gl.TEXTURE0);
+                        gl.bindTexture(gl.TEXTURE_2D, cameraTexture);
+                        gl.uniform1i(gl.getUniformLocation(shaderProgram, "cameraImage"), 0);
+                        gl.uniform1i(gl.getUniformLocation(shaderProgram, "filterMode"), filterMode);
+                        drawCameraQuad(gl);
+                        drewCameraAccess = true;
+                    }
+                }
+
+                // // Fallback to device camera feed for VR mode or unsupported passthrough
+                if (!drewCameraAccess && videoTexture) {
+                    bindCameraTexture(gl);
+                    drawCameraQuad(gl);
+                }
             }
         }
 
-        // Handle VR button
-        document.getElementById('vr-button').addEventListener('click', initXR);
+        function cleanupCamera() {
+            if (cameraStream) {
+                cameraStream.getTracks().forEach((track) => track.stop());
+                cameraStream = null;
+            }
+            preview.srcObject = null;
+        }
 
-        // Handle session end
         function onSessionEnd() {
             xrSession = null;
+            xrReferenceSpace = null;
+            xrGlLayer = null;
+            xrBinding = null;
+            useCameraAccess = false;
+            cleanupCamera();
+            vrButton.style.display = "block";
+            vrButton.disabled = false;
+            instructions.textContent = "Click \"Enter VR\" for paranormal passthrough vision";
         }
+
+        vrButton.addEventListener("click", initXR);
     </script>
 </body>
-</html> 
+</html>
