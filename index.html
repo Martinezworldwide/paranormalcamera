@@ -14,7 +14,11 @@
             height: 100vh;
             background-color: black;
         }
-        video, canvas {
+        /* // Hide raw video; filtered output is drawn to canvas */
+        #video {
+            display: none;
+        }
+        canvas {
             width: 90%;
             height: auto;
             max-width: 640px;
@@ -35,9 +39,6 @@
             text-align: center;
             margin-top: 10px;
         }
-        .mirrored {
-            transform: scaleX(-1);
-        }
     </style>
 </head>
 <body>
@@ -53,7 +54,7 @@
     </select>
     <a href="vr-paranormal.html" class="vr-button" style="background-color: #4CAF50; color: white; text-decoration: none; padding: 10px 20px; margin: 10px; border-radius: 5px;">Enter VR Mode</a>
     <div id="error"></div>
-    <video id="video" autoplay playsinline></video>
+    <video id="video" autoplay playsinline muted></video>
     <canvas id="canvas"></canvas>
     <script>
         const video = document.getElementById("video");
@@ -64,22 +65,111 @@
         const filterSelect = document.getElementById("filterSelect");
         const ctx = canvas.getContext("2d");
 
-        async function startCamera() {
+        let filterRunning = false;
+        let activeStream = null;
+
+        // // Enumerate available cameras and populate the dropdown
+        async function getCameras() {
+            if (!navigator.mediaDevices || !navigator.mediaDevices.enumerateDevices) {
+                errorDiv.textContent = "Camera enumeration is not supported in this browser.";
+                return;
+            }
+
             try {
+                // // Labels are only available after permission is granted once
+                const devices = await navigator.mediaDevices.enumerateDevices();
+                const videoDevices = devices.filter((device) => device.kind === "videoinput");
+
+                if (videoDevices.length === 0) {
+                    // // Keep default facing-mode options when no devices are exposed yet
+                    if (cameraSelect.options.length === 0) {
+                        cameraSelect.innerHTML = `
+                            <option value="environment" data-facing="environment">Back Camera</option>
+                            <option value="user" data-facing="user">Front Camera</option>
+                        `;
+                    }
+                    return;
+                }
+
+                const previousSelection = cameraSelect.value;
+                cameraSelect.innerHTML = "";
+
+                videoDevices.forEach((device, index) => {
+                    const option = document.createElement("option");
+                    option.value = device.deviceId || `camera-${index}`;
+                    option.textContent = device.label || `Camera ${index + 1}`;
+                    // // Guess facing mode from label when deviceId is used later
+                    if (/front|user|selfie/i.test(option.textContent)) {
+                        option.dataset.facing = "user";
+                    } else if (/back|rear|environment/i.test(option.textContent)) {
+                        option.dataset.facing = "environment";
+                    }
+                    cameraSelect.appendChild(option);
+                });
+
+                // // Restore prior selection when possible
+                if ([...cameraSelect.options].some((option) => option.value === previousSelection)) {
+                    cameraSelect.value = previousSelection;
+                }
+            } catch (err) {
+                console.error("Failed to enumerate cameras:", err);
+            }
+        }
+
+        function getSelectedFacingMode() {
+            const selected = cameraSelect.selectedOptions[0];
+            return selected?.dataset?.facing || "environment";
+        }
+
+        function stopActiveStream() {
+            if (activeStream) {
+                activeStream.getTracks().forEach((track) => track.stop());
+                activeStream = null;
+            }
+            video.srcObject = null;
+        }
+
+        async function startCamera() {
+            errorDiv.textContent = "";
+
+            if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+                errorDiv.textContent = "Error: Camera access requires HTTPS or localhost.";
+                return;
+            }
+
+            try {
+                stopActiveStream();
+
+                const selectedDeviceId = cameraSelect.value;
+                const facingMode = getSelectedFacingMode();
                 const constraints = {
                     video: {
-                        facingMode: { ideal: cameraSelect.value }
-                    }
+                        width: { ideal: 1280 },
+                        height: { ideal: 720 }
+                    },
+                    audio: false
                 };
+
+                // // Prefer explicit device selection when enumerated
+                if (selectedDeviceId && !selectedDeviceId.startsWith("camera-")) {
+                    constraints.video.deviceId = { exact: selectedDeviceId };
+                } else {
+                    constraints.video.facingMode = { ideal: facingMode };
+                }
+
                 const stream = await navigator.mediaDevices.getUserMedia(constraints);
+                activeStream = stream;
                 video.srcObject = stream;
+                await video.play();
+
                 startButton.style.display = "none";
 
-                // Apply mirroring for front camera
-                if (cameraSelect.value === "user") {
-                    video.classList.add("mirrored");
-                } else {
-                    video.classList.remove("mirrored");
+                // // Refresh camera labels after permission is granted
+                await getCameras();
+
+                if (!filterRunning) {
+                    filterRunning = true;
+                    requestAnimationFrame(applyFilter);
                 }
             } catch (err) {
                 console.error("Camera access denied:", err);
@@ -87,14 +177,18 @@
             }
         }
 
-        // Apply filter to the canvas
+        // // Draw camera frames to canvas and apply the selected filter
         function applyFilter() {
-            if (video.readyState === 4) { // Video is ready
-                canvas.width = video.videoWidth;
-                canvas.height = video.videoHeight;
+            if (video.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA && video.videoWidth > 0) {
+                if (canvas.width !== video.videoWidth || canvas.height !== video.videoHeight) {
+                    canvas.width = video.videoWidth;
+                    canvas.height = video.videoHeight;
+                }
 
-                // Apply mirroring for front camera
-                if (cameraSelect.value === "user") {
+                const facingMode = getSelectedFacingMode();
+                const mirror = facingMode === "user";
+
+                if (mirror) {
                     ctx.save();
                     ctx.scale(-1, 1);
                     ctx.drawImage(video, -canvas.width, 0, canvas.width, canvas.height);
@@ -103,51 +197,54 @@
                     ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
                 }
 
-                // Get image data and apply selected filter
-                const imageData = ctx.getImageData(0, 0, canvas.width, canvas.height);
-                const data = imageData.data;
                 const filter = filterSelect.value;
+                if (filter !== "none") {
+                    const imageData = ctx.getImageData(0, 0, canvas.width, canvas.height);
+                    const data = imageData.data;
 
-                if (filter === "negative") {
-                    for (let i = 0; i < data.length; i += 4) {
-                        data[i] = 255 - data[i]; // Invert red
-                        data[i + 1] = 255 - data[i + 1]; // Invert green
-                        data[i + 2] = 255 - data[i + 2]; // Invert blue
-                    }
-                } else if (filter === "thermal") {
-                    for (let i = 0; i < data.length; i += 4) {
-                        const avg = (data[i] + data[i + 1] + data[i + 2]) / 3;
-                        if (avg < 128) {
-                            data[i] = 0; // Red
-                            data[i + 1] = 0;
-                            data[i + 2] = 255 - avg * 2; // Blue
-                        } else {
-                            data[i] = (avg - 128) * 2; // Red
-                            data[i + 1] = 255 - (avg - 128) * 2; // Green
-                            data[i + 2] = 0;
+                    if (filter === "negative") {
+                        for (let i = 0; i < data.length; i += 4) {
+                            data[i] = 255 - data[i];
+                            data[i + 1] = 255 - data[i + 1];
+                            data[i + 2] = 255 - data[i + 2];
+                        }
+                    } else if (filter === "thermal") {
+                        for (let i = 0; i < data.length; i += 4) {
+                            const avg = (data[i] + data[i + 1] + data[i + 2]) / 3;
+                            if (avg < 128) {
+                                data[i] = 0;
+                                data[i + 1] = 0;
+                                data[i + 2] = 255 - avg * 2;
+                            } else {
+                                data[i] = (avg - 128) * 2;
+                                data[i + 1] = 255 - (avg - 128) * 2;
+                                data[i + 2] = 0;
+                            }
                         }
                     }
-                }
 
-                ctx.putImageData(imageData, 0, 0);
+                    ctx.putImageData(imageData, 0, 0);
+                }
             }
-            requestAnimationFrame(applyFilter);
+
+            if (filterRunning) {
+                requestAnimationFrame(applyFilter);
+            }
         }
 
-        startButton.addEventListener("click", () => {
-            startCamera();
-            video.addEventListener("play", applyFilter);
-        });
+        startButton.addEventListener("click", startCamera);
 
         cameraSelect.addEventListener("change", () => {
-            if (video.srcObject) {
-                const tracks = video.srcObject.getTracks();
-                tracks.forEach(track => track.stop());
+            if (activeStream) {
                 startCamera();
             }
         });
 
-        // Initialize camera selection
+        filterSelect.addEventListener("change", () => {
+            // // Filter changes apply on the next animation frame
+        });
+
+        // // Populate camera list on load; labels appear after first permission grant
         getCameras();
     </script>
 </body>
